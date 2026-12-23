@@ -104,6 +104,7 @@ namespace MedalClone
 
         // Capture & Quality Controls
         private ComboBox _cmbTargetMode;
+        private ComboBox _cmbCaptureBackend;
         private ComboBox _cmbMonitors;
         private ComboBox _cmbWindows;
         private CheckBox _chkCropWindow;
@@ -417,6 +418,21 @@ namespace MedalClone
                 SaveAndSyncLiveSettings();
             };
             p.Controls.Add(_cmbTargetMode);
+            y += 36;
+
+            AddLabel(p, "Capture Engine / Backend:", 8, y + 4);
+            _cmbCaptureBackend = CreateComboBox(200, y, 360);
+            _cmbCaptureBackend.Items.AddRange(new object[]
+            {
+                "DXGI Desktop Duplication (Lowest Latency)",
+                "Windows Graphics Capture — WGC (Best for DX12 / Borderless)"
+            });
+            _cmbCaptureBackend.SelectedIndexChanged += (s, e) =>
+            {
+                UpdateCaptureModeVisibility();
+                SaveAndSyncLiveSettings();
+            };
+            p.Controls.Add(_cmbCaptureBackend);
             y += 36;
 
             AddLabel(p, "Display / Monitor:", 8, y + 4);
@@ -1108,6 +1124,7 @@ namespace MedalClone
             try
             {
                 _cmbTargetMode.SelectedIndex = (int)_config.TargetMode;
+                _cmbCaptureBackend.SelectedIndex = (int)_config.CaptureBackend;
                 _chkCropWindow.Checked = _config.CropToWindowInGameMode;
                 _chkCaptureCursor.Checked = _config.CaptureMouseCursor;
                 _numClipSeconds.Value = Math.Max(5, Math.Min(600, _config.ClipLengthSeconds));
@@ -1164,12 +1181,13 @@ namespace MedalClone
         {
             int mode = _cmbTargetMode.SelectedIndex;
             _cmbWindows.Enabled = (mode == 2);
-            _chkCropWindow.Enabled = (mode == 1);
+            _chkCropWindow.Enabled = (mode == 1 && _cmbCaptureBackend.SelectedIndex == 0);
         }
 
         private void ReadControlsIntoConfig()
         {
             _config.TargetMode = (CaptureTargetMode)Math.Max(0, _cmbTargetMode.SelectedIndex);
+            _config.CaptureBackend = (CaptureBackendMode)Math.Max(0, _cmbCaptureBackend.SelectedIndex);
             if (_cmbMonitors.SelectedItem is MonitorInfo)
                 _config.SelectedMonitorDevice = ((MonitorInfo)_cmbMonitors.SelectedItem).DeviceName;
 

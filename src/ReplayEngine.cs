@@ -112,6 +112,7 @@ namespace MedalClone
         {
             // Update all settings that can be applied seamlessly without resetting the video encoder
             _config.TargetMode = updated.TargetMode;
+            _config.CaptureBackend = updated.CaptureBackend;
             _config.SpecificWindowProcess = updated.SpecificWindowProcess;
             _config.SpecificWindowTitle = updated.SpecificWindowTitle;
             _config.CropToWindowInGameMode = updated.CropToWindowInGameMode;
@@ -678,6 +679,7 @@ namespace MedalClone
             IntPtr pCtx = IntPtr.Zero;
             IntPtr pFrameTex = IntPtr.Zero;
             NativeInterop.IDXGIOutputDuplication dupl = null;
+            WgcCaptureSession wgc = null;
             NativeInterop.IMFDXGIDeviceManager dxgiMgr = null;
             NativeInterop.IMFTransform vpMft = null;
             NativeInterop.IMFTransform h264Mft = null;
@@ -888,10 +890,17 @@ namespace MedalClone
                 double frameIntervalMs = 1000.0 / fps;
                 double nextFrameMs = 0;
                 int fpsCounter = 0;
+                int sourceNewFrameCounter = 0;
+                int sourceNewFps = 0;
+                string baseCaptureLabel = "Initializing...";
                 long fpsTimerMs = _masterClock.ElapsedMilliseconds;
                 int targetCheckCounter = 999; // Check immediately on frame 0!
                 IntPtr cachedSpecificHwnd = IntPtr.Zero;
                 bool hasAcquiredAtLeastOneDuplFrame = false;
+                bool hasAcquiredWgcFrame = false;
+                long nextWgcRetryMs = 0;
+                bool lastWgcCursor = _config.CaptureMouseCursor;
+                uint selfPid = (uint)Process.GetCurrentProcess().Id;
 
                 while (_running)
                 {
@@ -920,10 +929,131 @@ namespace MedalClone
                         }
 
                         bool capturedCustomWindow = false;
+                        bool capturedByWgc = false;
+
+                        if (_config.CaptureBackend == CaptureBackendMode.WindowsGraphicsCapture)
+                        {
+                            IntPtr desiredTarget = mon.MonitorHandle;
+                            bool desiredIsWindow = false;
+
+                            if (_config.TargetMode == CaptureTargetMode.SpecificWindow)
+                            {
+                                if (cachedSpecificHwnd != IntPtr.Zero && NativeInterop.IsWindow(cachedSpecificHwnd) && !NativeInterop.IsIconic(cachedSpecificHwnd))
+                                {
+                                    desiredTarget = cachedSpecificHwnd;
+                                    desiredIsWindow = true;
+                                }
+                            }
+                            else if (_config.TargetMode == CaptureTargetMode.ForegroundGame)
+                            {
+                                IntPtr fgHwnd = NativeInterop.GetForegroundWindow();
+                                if (fgHwnd != IntPtr.Zero && NativeInterop.IsWindow(fgHwnd) && !NativeInterop.IsIconic(fgHwnd))
+                                {
+                                    uint fgPid = 0;
+                                    NativeInterop.GetWindowThreadProcessId(fgHwnd, out fgPid);
+                                    if (fgPid != 0 && fgPid != selfPid && !IsShellWindowProcess(fgPid))
+                                    {
+                                        NativeInterop.RECT wrc;
+                                        if (NativeInterop.DwmGetWindowAttribute(fgHwnd, NativeInterop.DWMWA_EXTENDED_FRAME_BOUNDS, out wrc, Marshal.SizeOf(typeof(NativeInterop.RECT))) != 0)
+                                            NativeInterop.GetWindowRect(fgHwnd, out wrc);
+                                        if (wrc.Width > 64 && wrc.Height > 64)
+                                        {
+                                            desiredTarget = fgHwnd;
+                                            desiredIsWindow = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (wgc != null && (wgc.TargetHandle != desiredTarget || wgc.IsWindowTarget != desiredIsWindow))
+                            {
+                                wgc.Dispose();
+                                wgc = null;
+                                hasAcquiredWgcFrame = false;
+                                nextWgcRetryMs = 0;
+                            }
+
+                            if (wgc == null && desiredTarget != IntPtr.Zero && _masterClock.ElapsedMilliseconds >= nextWgcRetryMs)
+                            {
+                                var candidate = new WgcCaptureSession();
+                                if (candidate.TryStart(pDev, desiredTarget, desiredIsWindow, _config.CaptureMouseCursor))
+                                {
+                                    wgc = candidate;
+                                    hasAcquiredWgcFrame = false;
+                                    lastWgcCursor = _config.CaptureMouseCursor;
+                                    baseCaptureLabel = desiredIsWindow ? "WGC Win" : "WGC Mon";
+                                    CapturePathStatus = string.Format("{0} starting...", baseCaptureLabel);
+                                }
+                                else
+                                {
+                                    lastDuplHr = candidate.LastHr;
+                                    candidate.Dispose();
+                                    nextWgcRetryMs = _masterClock.ElapsedMilliseconds + 1000;
+                                }
+                            }
+
+                            if (wgc != null && wgc.IsActive)
+                            {
+                                bool wantCursor = _config.CaptureMouseCursor;
+                                if (wantCursor != lastWgcCursor)
+                                {
+                                    wgc.SetCursorEnabled(wantCursor);
+                                    lastWgcCursor = wantCursor;
+                                }
+
+                                bool gotFrame = wgc.TryAcquireLatestFrame((pWgcTex, cw, ch) =>
+                                {
+                                    IntPtr vtableTex = Marshal.ReadIntPtr(pWgcTex);
+                                    var getDesc = (NativeInterop.GetDescDelegate)Marshal.GetDelegateForFunctionPointer(
+                                        Marshal.ReadIntPtr(vtableTex, 10 * IntPtr.Size), typeof(NativeInterop.GetDescDelegate));
+                                    NativeInterop.D3D11_TEXTURE2D_DESC wDesc;
+                                    getDesc(pWgcTex, out wDesc);
+
+                                    if (wDesc.Width != curTexW || wDesc.Height != curTexH || wDesc.Format != curTexFmt)
+                                    {
+                                        if (ReconfigureFrameTextureAndVpInput(d3dDev, vpMft, ref pFrameTex, wDesc.Width, wDesc.Height, wDesc.Format, fps))
+                                        {
+                                            curTexW = wDesc.Width;
+                                            curTexH = wDesc.Height;
+                                            curTexFmt = wDesc.Format;
+                                        }
+                                    }
+
+                                    copyResource(pCtx, pFrameTex, pWgcTex);
+                                    hasAcquiredWgcFrame = true;
+                                    sourceNewFrameCounter++;
+                                    baseCaptureLabel = string.Format("WGC {0} {1}x{2}", wgc.IsWindowTarget ? "Win" : "Mon", curTexW, curTexH);
+                                    CapturePathStatus = string.Format("{0} ({1} fps)", baseCaptureLabel, sourceNewFps);
+                                });
+
+                                if (gotFrame || hasAcquiredWgcFrame)
+                                {
+                                    capturedByWgc = true;
+                                }
+                                else if (wgc.LastHr < 0)
+                                {
+                                    wgc.Dispose();
+                                    wgc = null;
+                                    hasAcquiredWgcFrame = false;
+                                    nextWgcRetryMs = _masterClock.ElapsedMilliseconds + 1000;
+                                }
+                                else
+                                {
+                                    // Session is active and waiting for its first frame
+                                    capturedByWgc = true;
+                                }
+                            }
+                        }
+                        else if (wgc != null)
+                        {
+                            wgc.Dispose();
+                            wgc = null;
+                            hasAcquiredWgcFrame = false;
+                        }
 
                         // Check if we should crop/capture a specific non-fullscreen window via GDI/PrintWindow
-                        if (_config.TargetMode == CaptureTargetMode.SpecificWindow ||
-                            (_config.TargetMode == CaptureTargetMode.ForegroundGame && _config.CropToWindowInGameMode))
+                        if (!capturedByWgc && (_config.TargetMode == CaptureTargetMode.SpecificWindow ||
+                            (_config.TargetMode == CaptureTargetMode.ForegroundGame && _config.CropToWindowInGameMode)))
                         {
                             IntPtr targetHwnd = _config.TargetMode == CaptureTargetMode.SpecificWindow
                                 ? cachedSpecificHwnd
@@ -958,13 +1088,15 @@ namespace MedalClone
                                     if (_config.CaptureMouseCursor)
                                         DrawCursorOnGdi(hdcMem, wrc.Left, wrc.Top, srcW, srcH, wrc.Width, wrc.Height);
                                     updateSubresource(pCtx, pFrameTex, 0, IntPtr.Zero, pDibBits, (uint)(srcW * 4), 0);
-                                    CapturePathStatus = string.Format("GDI Window {0}x{1}", wrc.Width, wrc.Height);
+                                    sourceNewFrameCounter++;
+                                    baseCaptureLabel = string.Format("GDI Window {0}x{1}", wrc.Width, wrc.Height);
+                                    CapturePathStatus = string.Format("{0} ({1} fps)", baseCaptureLabel, sourceNewFps);
                                     capturedCustomWindow = true;
                                 }
                             }
                         }
 
-                        if (!capturedCustomWindow)
+                        if (!capturedByWgc && !capturedCustomWindow)
                         {
                             bool duplFrameUpdated = false;
                             if (dupl == null && pOutput != IntPtr.Zero && _masterClock.ElapsedMilliseconds >= nextDuplRetryMs)
@@ -1008,10 +1140,12 @@ namespace MedalClone
                                             Marshal.Release(pDesktopTex);
                                             hasAcquiredAtLeastOneDuplFrame = true;
                                             duplFrameUpdated = true;
+                                            sourceNewFrameCounter++;
 
                                             string fmtLabel = (curTexFmt == 10 || curTexFmt == 24) ? "HDR" : (curTexFmt == 87 ? "SDR" : "FMT " + curTexFmt);
                                             string protSuffix = fi.ProtectedContentMaskedOut != 0 ? " [Protected]" : "";
-                                            CapturePathStatus = string.Format("DXGI {0}x{1} {2}{3}", curTexW, curTexH, fmtLabel, protSuffix);
+                                            baseCaptureLabel = string.Format("DXGI {0}x{1} {2}{3}", curTexW, curTexH, fmtLabel, protSuffix);
+                                            CapturePathStatus = string.Format("{0} ({1} fps)", baseCaptureLabel, sourceNewFps);
                                         }
                                         Marshal.Release(pRes);
                                     }
@@ -1054,7 +1188,9 @@ namespace MedalClone
                                 if (_config.CaptureMouseCursor)
                                     DrawCursorOnGdi(hdcMem, mon.Left, mon.Top, srcW, srcH, srcW, srcH);
                                 updateSubresource(pCtx, pFrameTex, 0, IntPtr.Zero, pDibBits, (uint)(srcW * 4), 0);
-                                CapturePathStatus = "GDI Fallback (DXGI 0x" + lastDuplHr.ToString("X8") + ")";
+                                sourceNewFrameCounter++;
+                                baseCaptureLabel = "GDI Fallback (DXGI 0x" + lastDuplHr.ToString("X8") + ")";
+                                CapturePathStatus = string.Format("{0} ({1} fps)", baseCaptureLabel, sourceNewFps);
                             }
                         }
 
@@ -1185,7 +1321,10 @@ namespace MedalClone
                     if (elapsedFpsMs >= 1000)
                     {
                         CurrentFps = (float)(fpsCounter * 1000.0 / elapsedFpsMs);
+                        sourceNewFps = (int)Math.Round(sourceNewFrameCounter * 1000.0 / elapsedFpsMs);
+                        CapturePathStatus = string.Format("{0} ({1} fps)", baseCaptureLabel, sourceNewFps);
                         fpsCounter = 0;
+                        sourceNewFrameCounter = 0;
                         fpsTimerMs = _masterClock.ElapsedMilliseconds;
                     }
                 }
@@ -1204,6 +1343,7 @@ namespace MedalClone
                 if (h264Mft != null) try { Marshal.ReleaseComObject(h264Mft); } catch { }
                 if (vpMft != null) try { Marshal.ReleaseComObject(vpMft); } catch { }
                 if (dxgiMgr != null) try { Marshal.ReleaseComObject(dxgiMgr); } catch { }
+                if (wgc != null) try { wgc.Dispose(); } catch { }
                 if (dupl != null) try { Marshal.ReleaseComObject(dupl); } catch { }
                 if (pFrameTex != IntPtr.Zero) Marshal.Release(pFrameTex);
                 if (pCtx != IntPtr.Zero) Marshal.Release(pCtx);
@@ -1213,6 +1353,25 @@ namespace MedalClone
                 if (pFactory != IntPtr.Zero) Marshal.Release(pFactory);
 
                 NativeInterop.MFShutdown();
+            }
+        }
+
+        private static bool IsShellWindowProcess(uint pid)
+        {
+            try
+            {
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    string name = p.ProcessName;
+                    return string.Equals(name, "explorer", StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(name, "ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(name, "SearchHost", StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(name, "StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 

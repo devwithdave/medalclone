@@ -16,6 +16,12 @@ namespace MedalClone
         SpecificWindow = 2
     }
 
+    public enum CaptureBackendMode
+    {
+        DxgiDesktopDuplication = 0,
+        WindowsGraphicsCapture = 1
+    }
+
     public enum AudioIsolationMode
     {
         AllSystemAudio = 0,          // Captures all desktop audio (plus isolates configured apps if separate volume/exclusion is needed)
@@ -29,6 +35,7 @@ namespace MedalClone
         public string AdapterName;
         public string DeviceName;
         public int Left, Top, Right, Bottom;
+        public IntPtr MonitorHandle;
         public int Width { get { return Right - Left; } }
         public int Height { get { return Bottom - Top; } }
 
@@ -68,6 +75,7 @@ namespace MedalClone
     {
         // Capture Target
         public CaptureTargetMode TargetMode = CaptureTargetMode.DesktopMonitor;
+        public CaptureBackendMode CaptureBackend = CaptureBackendMode.WindowsGraphicsCapture;
         public string SelectedMonitorDevice = ""; // empty = primary/first
         public string SpecificWindowProcess = "";
         public string SpecificWindowTitle = "";
@@ -171,6 +179,7 @@ namespace MedalClone
                 var sb = new StringBuilder();
                 sb.AppendLine("# MedalClone Configuration");
                 sb.AppendLine("TargetMode=" + (int)TargetMode);
+                sb.AppendLine("CaptureBackend=" + (int)CaptureBackend);
                 sb.AppendLine("SelectedMonitorDevice=" + (SelectedMonitorDevice ?? ""));
                 sb.AppendLine("SpecificWindowProcess=" + (SpecificWindowProcess ?? ""));
                 sb.AppendLine("SpecificWindowTitle=" + (SpecificWindowTitle ?? ""));
@@ -240,6 +249,9 @@ namespace MedalClone
                     {
                         case "TargetMode":
                             if (int.TryParse(val, out iv) && iv >= 0 && iv <= 2) cfg.TargetMode = (CaptureTargetMode)iv;
+                            break;
+                        case "CaptureBackend":
+                            if (int.TryParse(val, out iv) && iv >= 0 && iv <= 1) cfg.CaptureBackend = (CaptureBackendMode)iv;
                             break;
                         case "SelectedMonitorDevice": cfg.SelectedMonitorDevice = val; break;
                         case "SpecificWindowProcess": cfg.SpecificWindowProcess = val; break;
@@ -372,7 +384,8 @@ namespace MedalClone
                                     Left = odesc.Left,
                                     Top = odesc.Top,
                                     Right = odesc.Right,
-                                    Bottom = odesc.Bottom
+                                    Bottom = odesc.Bottom,
+                                    MonitorHandle = odesc.Monitor
                                 });
                             }
                             Marshal.ReleaseComObject(output1);
