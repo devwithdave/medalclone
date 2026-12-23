@@ -1,0 +1,25 @@
+# Build artifacts & binaries
+*.exe
+*.dll
+*.pdb
+*.obj
+
+# User settings & local clips
+*.ini
+*.mp4
+*.mkv
+*.avi
+
+# Scratch / temporary files
+scratch/
+*.tmp
+*.log
+
+# Visual Studio / VS Code / OS files
+.vs/
+.vscode/
+bin/
+obj/
+Thumbs.db
+desktop.ini
+.DS_Store
